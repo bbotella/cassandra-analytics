@@ -20,7 +20,10 @@
 package org.apache.cassandra.cdc.msg;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.jetbrains.annotations.NotNull;
 
@@ -34,6 +37,7 @@ public class RangeTombstone
     public final boolean startInclusive;
     final List<Value> endBound;
     public final boolean endInclusive;
+    private final Set<String> reversedClusteringColumns;
 
     public RangeTombstone()
     {
@@ -41,15 +45,32 @@ public class RangeTombstone
         this.startBound = null;
         this.endInclusive = false;
         this.endBound = null;
+        this.reversedClusteringColumns = Collections.emptySet();
     }
 
     public RangeTombstone(@NotNull List<Value> startBound, boolean startInclusive,
                           @NotNull List<Value> endBound, boolean endInclusive)
     {
+        this(startBound, startInclusive, endBound, endInclusive, Collections.emptySet());
+    }
+
+    /**
+     * The bounds should be passed in storage order (e.g. start bound greater than end bound for descending order).
+     */
+    public RangeTombstone(@NotNull List<Value> startBound, boolean startInclusive,
+                          @NotNull List<Value> endBound, boolean endInclusive,
+                          @NotNull Set<String> reversedClusteringColumns)
+    {
         this.startBound = new ArrayList<>(startBound);
         this.startInclusive = startInclusive;
         this.endBound = new ArrayList<>(endBound);
         this.endInclusive = endInclusive;
+        this.reversedClusteringColumns = Collections.unmodifiableSet(new HashSet<>(reversedClusteringColumns));
+    }
+
+    public boolean isReversed(String columnName)
+    {
+        return reversedClusteringColumns.contains(columnName);
     }
 
     public List<Value> getStartBound()

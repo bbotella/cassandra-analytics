@@ -21,12 +21,15 @@ package org.apache.cassandra.cdc;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.junit.jupiter.params.ParameterizedTest;
@@ -44,6 +47,7 @@ import org.apache.cassandra.cdc.api.RangeTombstoneData;
 import org.apache.cassandra.cdc.avro.AvroByteRecordTransformer;
 import org.apache.cassandra.cdc.avro.AvroConstants;
 import org.apache.cassandra.cdc.avro.AvroSchemas;
+import org.apache.cassandra.cdc.avro.CdcEventUtils;
 import org.apache.cassandra.cdc.avro.CqlToAvroSchemaConverter;
 import org.apache.cassandra.cdc.avro.TestSchemaStore;
 import org.apache.cassandra.cdc.msg.CdcEvent;
@@ -55,6 +59,7 @@ import org.apache.cassandra.spark.utils.test.TestSchema;
 
 import static org.apache.cassandra.cdc.test.CdcTester.testWith;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests that exercise the CDC-to-Avro byte-serialization pipeline ({@code cdc_bytes.avsc}),
@@ -196,10 +201,10 @@ public class AvroByteRecordTransformerTest extends CdcTestBase
         long upper = 200L;
 
         TestSchema.Builder schemaBuilder = TestSchema.builder(bridge)
-                                                      .withPartitionKey("pk", bridge.uuid())
-                                                      .withClusteringKey("ck", bridge.bigint())
-                                                      .withSortOrder(CqlField.SortOrder.DESC)
-                                                      .withColumn("c1", bridge.text());
+                                                     .withPartitionKey("pk", bridge.uuid())
+                                                     .withClusteringKey("ck", bridge.bigint())
+                                                     .withSortOrder(CqlField.SortOrder.DESC)
+                                                     .withColumn("c1", bridge.text());
 
         AtomicReference<CqlTable> tableRef = new AtomicReference<>();
         testWith(bridge, cdcBridge, commitLogDir, schemaBuilder)
@@ -240,7 +245,8 @@ public class AvroByteRecordTransformerTest extends CdcTestBase
 
             @SuppressWarnings("unchecked")
             List<GenericRecord> rangePredicates = (List<GenericRecord>) record.get(AvroConstants.RANGE_KEY);
-            assertThat(rangePredicates).as("range predicates should be published for a range deletion").isNotNull();
+            assertThat(rangePredicates).as("range predicates should be published for a range deletion")
+                                       .hasSize(2);
 
             Map<String, Long> valueByOperator = new HashMap<>();
             for (GenericRecord predicate : rangePredicates)
@@ -266,5 +272,291 @@ public class AvroByteRecordTransformerTest extends CdcTestBase
                 .containsEntry("LT", upper);
         })
         .run();
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testDescendingRangeAfterEquality(CassandraVersion version)
+    {
+        // DELETE FROM tbl1
+        //  WHERE pk = ?
+        //    AND a = 10
+        //    AND b = 20
+        //    AND c >= 100
+        //    AND c < 200;
+        testCompositeRangeDeletes(Collections.singletonList(range(10L, 20L, 200L, false,
+                                                                  10L, 20L, 100L, true)),
+                                  event -> assertThat(predicates(event))
+                                           .containsExactlyInAnyOrder("a EQ 10", "b EQ 20", "c LT 200", "c GTE 100"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testAscendingRangeAfterEquality(CassandraVersion version)
+    {
+        // DELETE FROM tbl1
+        //  WHERE pk = ?
+        //    AND a = 10
+        //    AND b > 100
+        //    AND b <= 200;
+        testCompositeRangeDeletes(Collections.singletonList(range(10L, 100L, null, false,
+                                                                  10L, 200L, null, true)),
+                                  event -> assertThat(predicates(event))
+                                           .containsExactlyInAnyOrder("a EQ 10", "b GT 100", "b LTE 200"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testOneSideDescendingRange(CassandraVersion version)
+    {
+        // DELETE FROM tbl1
+        //  WHERE pk = ?
+        //    AND a = 10
+        //    AND b = 20
+        //    AND c >= 100;
+        testCompositeRangeDeletes(Collections.singletonList(range(10L, 20L, null, true,
+                                                                  10L, 20L, 100L, true)),
+                                  event -> assertThat(predicates(event))
+                                           .containsExactlyInAnyOrder("a EQ 10", "b EQ 20", "c GTE 100"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testMultipleRangesWithSameSuffix(CassandraVersion version)
+    {
+        // DELETE FROM tbl1
+        //  WHERE pk = ?
+        //    AND a IN (10, 11)
+        //    AND b = 20
+        //    AND c >= 100
+        //    AND c < 200;
+        testCompositeRangeDeletes(Arrays.asList(range(10L, 20L, 200L, false, 10L, 20L, 100L, true),
+                                                range(11L, 20L, 200L, false, 11L, 20L, 100L, true)),
+                                  event -> {
+                                      assertThat(event.getRangeTombstoneList()).hasSize(2);
+                                      assertThat(predicates(event)).containsExactlyInAnyOrder(
+                                      "a IN 10", "a IN 11", "b EQ 20", "c LT 200", "c GTE 100");
+                                  });
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testDisjointRangesWithDifferentBounds(CassandraVersion version)
+    {
+        // BEGIN BATCH
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 10
+        //       AND b = 20
+        //       AND c >= 100
+        //       AND c < 200;
+        //
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 10
+        //       AND b = 20
+        //       AND c >= 300
+        //       AND c < 400;
+        // APPLY BATCH;
+        //
+        // Equivalent to two range deletes in the same partition and equality prefix:
+        // [100, 200) and [300, 400).
+        assertUnsupportedRanges(Arrays.asList(range(10L, 20L, 200L, false, 10L, 20L, 100L, true),
+                                              range(10L, 20L, 400L, false, 10L, 20L, 300L, true)),
+                                "multiple range deletions with different bounds as flat predicates");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testMultipleRangesWithCorrelatedPrefixes(CassandraVersion version)
+    {
+        // BEGIN BATCH
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 10
+        //       AND b = 20
+        //       AND c >= 100
+        //       AND c < 200;
+        //
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 11
+        //       AND b = 21
+        //       AND c >= 100
+        //       AND c < 200;
+        // APPLY BATCH;
+        //
+        // should render "(a=10 AND b=20) OR (a=11 AND b=21)", not "a IN (10,11) AND b IN (20,21)".
+        // The latter also deletes (10,21) and (11,20).
+        assertUnsupportedRanges(Arrays.asList(range(10L, 20L, 200L, false, 10L, 20L, 100L, true),
+                                              range(11L, 21L, 200L, false, 11L, 21L, 100L, true)),
+                                "correlated clustering prefixes as independent IN predicates");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testDifferentEqualityPrefixLengths(CassandraVersion version)
+    {
+        // BEGIN BATCH
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 10
+        //       AND b >= 100
+        //       AND b < 200;
+        //
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 11
+        //       AND b = 20
+        //       AND c >= 100
+        //       AND c < 200;
+        // APPLY BATCH;
+        assertUnsupportedRanges(Arrays.asList(
+                                range(10L, 100L, null, true,
+                                      10L, 200L, null, false),
+                                range(11L, 20L, 200L, false,
+                                      11L, 20L, 100L, true)),
+                                "tuple or disjoint range deletions as flat predicates");
+    }
+
+
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testTupleRangeCannotBeFlattened(CassandraVersion version)
+    {
+        // BEGIN BATCH
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 5
+        //       AND b > 2;
+        //
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a < 5
+        //       AND a > 3;
+        //
+        //    DELETE FROM tbl1
+        //     WHERE pk = ?
+        //       AND a = 3
+        //       AND b <= 1;
+        // APPLY BATCH;
+        //
+        // The logical DELETE represents below expression, but it cannot be rendered
+        // in single Avro message due to flat "RangePredicate".
+        // (a = 5 AND b > 2) OR (a < 5 AND a > 3) OR (a = 3 AND b <= 1)
+        testCompositeRangeDeletes(Collections.singletonList(range(5L, 2L, null, false,
+                                                                  3L, 1L, null, true)),
+                                  event -> assertThatThrownBy(() -> predicates(event))
+                                           .isInstanceOf(UnsupportedOperationException.class));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testCompleteCartesianProduct(CassandraVersion version)
+    {
+        // DELETE FROM tbl1
+        //  WHERE pk = ?
+        //    AND a IN (10, 11)
+        //    AND b IN (20, 30)
+        //    AND c >= 100
+        //    AND c < 200;
+        List<RangeTombstoneData> ranges = Arrays.asList(
+        range(10L, 20L, 200L, false, 10L, 20L, 100L, true),
+        range(10L, 30L, 200L, false, 10L, 30L, 100L, true),
+        range(11L, 20L, 200L, false, 11L, 20L, 100L, true),
+        range(11L, 30L, 200L, false, 11L, 30L, 100L, true));
+        testCompositeRangeDeletes(ranges, event -> {
+            assertThat(event.getRangeTombstoneList()).hasSize(4);
+            assertThat(predicates(event)).containsExactlyInAnyOrder(
+            "a IN 10", "a IN 11", "b IN 20", "b IN 30", "c LT 200", "c GTE 100");
+        });
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.apache.cassandra.cdc.test.TestVersionSupplier#testVersions")
+    public void testIncompleteCartesianProduct(CassandraVersion version)
+    {
+        // DELETE FROM tbl1
+        //  WHERE pk = ?
+        //    AND (a, b) IN ((10, 20), (10, 30), (11, 20))
+        //    AND c >= 100
+        //    AND c < 200;
+        List<RangeTombstoneData> ranges = Arrays.asList(
+        range(10L, 20L, 200L, false, 10L, 20L, 100L, true),
+        range(10L, 30L, 200L, false, 10L, 30L, 100L, true),
+        range(11L, 20L, 200L, false, 11L, 20L, 100L, true));
+        assertUnsupportedRanges(ranges, "correlated clustering prefixes as independent IN predicates");
+    }
+
+    private void assertUnsupportedRanges(List<RangeTombstoneData> ranges, String reason)
+    {
+        testCompositeRangeDeletes(ranges, event -> {
+            assertThat(event.getRangeTombstoneList()).hasSize(ranges.size());
+            assertThatThrownBy(() -> predicates(event))
+            .isInstanceOf(UnsupportedOperationException.class)
+            .hasMessageContaining(reason);
+        });
+    }
+
+    /**
+     * Created table:
+     * <pre>
+     * CREATE TABLE tbl1 (
+     *     pk uuid,
+     *     a bigint,
+     *     b bigint,
+     *     c bigint,
+     *     v text,
+     *     PRIMARY KEY (pk, a, b, c)
+     * ) WITH CLUSTERING ORDER BY (a DESC, b ASC, c DESC)
+     *    AND cdc = true;
+     * </pre>
+     */
+    private void testCompositeRangeDeletes(List<RangeTombstoneData> ranges, Consumer<CdcEvent> checker)
+    {
+        TestSchema.Builder schemaBuilder = TestSchema.builder(bridge)
+                                                     .withPartitionKey("pk", bridge.uuid())
+                                                     .withClusteringKey("a", bridge.bigint())
+                                                     .withSortOrder(CqlField.SortOrder.DESC)
+                                                     .withClusteringKey("b", bridge.bigint())
+                                                     .withSortOrder(CqlField.SortOrder.ASC)
+                                                     .withClusteringKey("c", bridge.bigint())
+                                                     .withSortOrder(CqlField.SortOrder.DESC)
+                                                     .withColumn("v", bridge.text());
+        testWith(bridge, cdcBridge, commitLogDir, schemaBuilder)
+        .withNumRows(1)
+        .clearWriters()
+        .withWriter((tester, rows, writer) -> {
+            TestSchema.TestRow row = CdcTester.newUniqueRow(tester.schema, rows);
+            row.setRangeTombstones(ranges);
+            writer.accept(row, TimeUnit.MILLISECONDS.toMicros(System.currentTimeMillis()));
+        })
+        .withCdcEventChecker((testRows, events) -> {
+            assertThat(events).hasSize(1);
+            CdcEvent event = events.get(0);
+            assertThat(event.getKind()).isEqualTo(CdcEvent.Kind.RANGE_DELETE);
+            checker.accept(event);
+        })
+        .run();
+    }
+
+    private static RangeTombstoneData range(Long startA, Long startB, Long startC, boolean startInclusive,
+                                            Long endA, Long endB, Long endC, boolean endInclusive)
+    {
+        return new RangeTombstoneData(new RangeTombstoneData.Bound(new Object[]{startA, startB, startC}, startInclusive),
+                                      new RangeTombstoneData.Bound(new Object[]{endA, endB, endC}, endInclusive));
+    }
+
+    private static List<String> predicates(CdcEvent event)
+    {
+        List<String> result = new ArrayList<>();
+        for (Map<String, Object> predicate : CdcEventUtils.getRangeTombstone(event, v -> v.getValue().getLong()))
+        {
+            result.add(predicate.get(AvroConstants.FIELD_KEY) + " "
+                       + predicate.get(AvroConstants.RANGE_PREDICATE_KEY) + " "
+                       + predicate.get(AvroConstants.VALUE_KEY));
+        }
+        return result;
     }
 }

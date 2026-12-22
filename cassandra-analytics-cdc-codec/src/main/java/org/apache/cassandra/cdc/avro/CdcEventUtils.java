@@ -182,47 +182,77 @@ public final class CdcEventUtils
         {
             return null;
         }
+        // example range tombstone for comments:
+        // DELETE FROM events
+        //  WHERE pk = ?
+        //    AND a IN (10, 11)
+        //    AND b = 20
+        //    AND c >= 100
+        //    AND c < 200;
 
-        List<Map<String, Object>> result = new ArrayList<>();
-        int prefix = -1;
-        for (RangeTombstone rt : rangeTombstones)
-        {
-            List<Value> startBounds = rt.getStartBound();
-            List<Value> endBounds = rt.getEndBound();
-            int p = findLongestPrefix(startBounds, endBounds);
-            if (prefix == -1)
-            {
-                prefix = p;
-            }
-            if (p != prefix)
-            {
-                // prefix is different. It is from a batch that combines multiple deletes.
-                // not handling it at the moment.
-                LOGGER.warn("Not handling disjointed range deletion as it requires OR operator.");
-                return null;
-            }
-        }
+        RangeTombstone firstRT = rangeTombstones.get(0);
+        List<Value> start = firstRT.getStartBound();
+        List<Value> end = firstRT.getEndBound();
+        int prefix = findLongestPrefix(start, end);
 
-        // IN relation only exists within [0, prefix)
-        // How to determine if columns are in the IN clause?
-        // We collect the values of each column from the range tombstones.
-        // If the column has more than 1 values, we need to use IN.
-        // Otherwise, it is EQ. If there is a single range tombstone, it only has EQ.
+        // stores unique values of each individual clustering column in the equality prefix
+        // based on example:
+        // 0 index: (a) → {10, 11}
+        // 1 index: (b) → {20}
         List<Set<FieldValue>> uniqueClusteringPrefixValues = Stream.generate(() -> new HashSet<FieldValue>())
                                                                    .limit(prefix)
                                                                    .collect(Collectors.toList());
-        // collect the unique values of each clustering key upto the prefix position
+        // stores the actual combinations of prefix values
+        // based on example:
+        // [10, 20]
+        // [11, 20]
+        // it is used later to prevent invalid events for expressions like "a IN (X, Y) AND b IN (M, N)"
+        Set<List<FieldValue>> prefixTuples = new HashSet<>();
         for (RangeTombstone rt : rangeTombstones)
         {
-            List<Value> bound = rt.getStartBound();
+            List<Value> lower = rt.getStartBound();
+            List<Value> upper = rt.getEndBound();
+            int p = findLongestPrefix(lower, upper);
+
+            int longestBound = Math.max(lower.size(), upper.size()); // one-sided ranges can have bounds of different lengths
+            int rangeColumnCount = longestBound - p;
+            // ensure that all tombstones have their equality prefix and range restriction at the same positions,
+            // and that at most one clustering range condition remains
+            if (p != prefix || rangeColumnCount > 1)
+            {
+                throw new UnsupportedOperationException("Cannot encode tuple or disjoint range deletions as flat predicates");
+            }
+
+            // validate that all tombstones have the same range suffix
+            if (!sameRangeSuffix(firstRT, rt, prefix, true) || !sameRangeSuffix(firstRT, rt, prefix, false))
+            {
+                throw new UnsupportedOperationException("Cannot encode multiple range deletions with different bounds as flat predicates");
+            }
+
+            List<FieldValue> tuple = new ArrayList<>(prefix);
             for (int i = 0; i < prefix; i++)
             {
-                FieldValue value = new FieldValue(bound.get(i));
-                Set<FieldValue> uniqeValues = uniqueClusteringPrefixValues.get(i);
-                uniqeValues.add(value);
+                FieldValue value = new FieldValue(lower.get(i));
+                uniqueClusteringPrefixValues.get(i).add(value);
+                tuple.add(value);
             }
+            prefixTuples.add(tuple);
         }
-        // determine the relation. It is IN if there are multiple unique values; if there is just one, it is EQ.
+
+        // Independent IN predicates must not introduce combinations that were not deleted.
+        // Compare cardinalities without overflowing when there are many prefix columns.
+        int combinations = 1;
+        for (Set<FieldValue> values : uniqueClusteringPrefixValues)
+        {
+            combinations *= values.size();
+        }
+        if (combinations != prefixTuples.size())
+        {
+            throw new UnsupportedOperationException("Cannot encode correlated clustering prefixes as independent IN predicates");
+        }
+
+        List<Map<String, Object>> result = new ArrayList<>();
+        // generate EQ and IN predicates
         for (Set<FieldValue> valueSet : uniqueClusteringPrefixValues)
         {
             for (FieldValue fv : valueSet)
@@ -233,35 +263,57 @@ public final class CdcEventUtils
             }
         }
 
-        // After finishing the EQ / IN parts, now we are at the actual range part.
-        // The values are the same across all range tombstones. So we can just pick the first one.
-        RangeTombstone firstRT = rangeTombstones.get(0);
-        boolean startInclusive = firstRT.startInclusive;
-        boolean endInclusive = firstRT.endInclusive;
-        List<Value> start = firstRT.getStartBound();
-        List<Value> end = firstRT.getEndBound();
-        int index = prefix;
-        int longest = Math.max(start.size(), end.size());
-        while (index < longest)
+        // Range column needs direction-aware comparison operators.
+        // Keep each physical bound value and inclusivity flag together.
+        if (prefix < start.size())
         {
-            if (index < start.size())
-            {
-                Value v = start.get(index);
-                result.add(makeRangePredicate(columnName(v),
-                                              startInclusive ? "GTE" : "GT",
-                                              encoder.apply(v)));
-            }
-            if (index < end.size())
-            {
-                Value v = end.get(index);
-                result.add(makeRangePredicate(columnName(v),
-                                              endInclusive ? "LTE" : "LT",
-                                              encoder.apply(v)));
-            }
-            index++;
+            // generate lower bound predicate
+            Value v = start.get(prefix);
+            result.add(makeRangePredicate(columnName(v),
+                                          rangeOperator(true, firstRT.startInclusive, firstRT.isReversed(v.columnName)),
+                                          encoder.apply(v)));
+        }
+        if (prefix < end.size())
+        {
+            // generate upper bound predicate
+            Value v = end.get(prefix);
+            result.add(makeRangePredicate(columnName(v),
+                                          rangeOperator(false, firstRT.endInclusive, firstRT.isReversed(v.columnName)),
+                                          encoder.apply(v)));
         }
 
         return result;
+    }
+
+    private static boolean sameRangeSuffix(RangeTombstone first, RangeTombstone other, int prefix, boolean isStart)
+    {
+        List<Value> firstBound = isStart ? first.getStartBound() : first.getEndBound();
+        List<Value> otherBound = isStart ? other.getStartBound() : other.getEndBound();
+        if (firstBound.size() != otherBound.size())
+        {
+            return false;
+        }
+        if (firstBound.size() == prefix)
+        {
+            return true;
+        }
+
+        Value firstValue = firstBound.get(prefix);
+        Value otherValue = otherBound.get(prefix);
+        boolean firstInclusive = isStart ? first.startInclusive : first.endInclusive;
+        boolean otherInclusive = isStart ? other.startInclusive : other.endInclusive;
+        return firstInclusive == otherInclusive
+               && valueMatches(firstValue, otherValue)
+               && first.isReversed(firstValue.columnName) == other.isReversed(otherValue.columnName);
+    }
+
+    private static String rangeOperator(boolean isStart, boolean inclusive, boolean reversed)
+    {
+        if (isStart != reversed)
+        {
+            return inclusive ? "GTE" : "GT";
+        }
+        return inclusive ? "LTE" : "LT";
     }
 
     private static Map<String, Object> makeRangePredicate(String columnName, String predicateType, Object value)
@@ -271,6 +323,7 @@ public final class CdcEventUtils
     }
 
     // return index of the longest prefix (exclusive)
+    // count common columns that can be represented by equality or membership operators
     private static int findLongestPrefix(List<Value> bound1, List<Value> bound2)
     {
         int s1 = bound1.size();
